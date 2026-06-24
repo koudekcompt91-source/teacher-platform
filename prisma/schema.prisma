@@ -1,0 +1,420 @@
+// ============================================================================
+// Teacher Platform — Multi-tenant educational SaaS
+// ----------------------------------------------------------------------------
+// Tenancy model: ROW-LEVEL multi-tenancy. The `Teacher` is the tenant root.
+// Every tenant-owned table carries a `teacherId` discriminator (denormalized
+// where needed) and is indexed on it, so the application layer can ALWAYS
+// scope queries with `where: { teacherId }` and guarantee isolation.
+//
+// Recommended hardening (DB layer): enable PostgreSQL Row-Level Security on
+// every tenant-owned table and set `app.current_teacher_id` per request, so a
+// missing `teacherId` filter can never leak cross-tenant data. The schema
+// below is designed to make that straightforward.
+// ============================================================================
+
+generator client {
+  provider = "prisma-client"
+  output   = "../app/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ============================================================================
+// Enums
+// ============================================================================
+
+/// Platform-wide access role attached to a User account.
+enum Role {
+  ADMIN
+  TEACHER
+  STUDENT
+}
+
+/// Pricing model of a course. Teacher toggles this from the dashboard.
+enum CourseAccess {
+  FREE
+  PAID
+}
+
+/// Publication lifecycle of a course.
+enum CourseStatus {
+  DRAFT
+  PUBLISHED
+  ARCHIVED
+}
+
+/// Lifecycle of a student's enrollment in a course.
+enum EnrollmentStatus {
+  PENDING // awaiting payment / approval
+  ACTIVE
+  COMPLETED
+  CANCELLED
+}
+
+/// Lifecycle of a payment for a paid-course enrollment.
+enum PaymentStatus {
+  PENDING
+  PAID
+  FAILED
+  REFUNDED
+}
+
+/// Algerian school grade levels a course can target.
+enum AcademicLevel {
+  PRIMARY
+  MIDDLE_1
+  MIDDLE_2
+  MIDDLE_3
+  MIDDLE_4
+  SECONDARY_1
+  SECONDARY_2
+  BAC
+}
+
+/// Lifecycle of a teacher payout request.
+enum WithdrawalStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  PAID
+}
+
+/// Algerian administrative divisions (58 wilayas). Value = official name,
+/// identifier order follows the official wilaya code (1..58).
+enum Wilaya {
+  ADRAR // 01
+  CHLEF // 02
+  LAGHOUAT // 03
+  OUM_EL_BOUAGHI // 04
+  BATNA // 05
+  BEJAIA // 06
+  BISKRA // 07
+  BECHAR // 08
+  BLIDA // 09
+  BOUIRA // 10
+  TAMANRASSET // 11
+  TEBESSA // 12
+  TLEMCEN // 13
+  TIARET // 14
+  TIZI_OUZOU // 15
+  ALGER // 16
+  DJELFA // 17
+  JIJEL // 18
+  SETIF // 19
+  SAIDA // 20
+  SKIKDA // 21
+  SIDI_BEL_ABBES // 22
+  ANNABA // 23
+  GUELMA // 24
+  CONSTANTINE // 25
+  MEDEA // 26
+  MOSTAGANEM // 27
+  MSILA // 28
+  MASCARA // 29
+  OUARGLA // 30
+  ORAN // 31
+  EL_BAYADH // 32
+  ILLIZI // 33
+  BORDJ_BOU_ARRERIDJ // 34
+  BOUMERDES // 35
+  EL_TARF // 36
+  TINDOUF // 37
+  TISSEMSILT // 38
+  EL_OUED // 39
+  KHENCHELA // 40
+  SOUK_AHRAS // 41
+  TIPAZA // 42
+  MILA // 43
+  AIN_DEFLA // 44
+  NAAMA // 45
+  AIN_TEMOUCHENT // 46
+  GHARDAIA // 47
+  RELIZANE // 48
+  TIMIMOUN // 49
+  BORDJ_BADJI_MOKHTAR // 50
+  OULED_DJELLAL // 51
+  BENI_ABBES // 52
+  IN_SALAH // 53
+  IN_GUEZZAM // 54
+  TOUGGOURT // 55
+  DJANET // 56
+  EL_MGHAIR // 57
+  EL_MENIAA // 58
+}
+
+// ============================================================================
+// Identity
+// ============================================================================
+
+/// Global identity / auth account. A single login can be an ADMIN, a TEACHER
+/// (1:1 -> Teacher) and/or a STUDENT under one or more teachers (Student[]).
+model User {
+  id           String  @id @default(cuid())
+  email        String  @unique
+  passwordHash String? // null when using an external identity provider
+  fullName     String
+  phone        String?
+  avatarUrl    String?
+  role         Role    @default(STUDENT)
+  isActive     Boolean @default(true)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Relations
+  teacher         Teacher? // populated when role = TEACHER
+  studentProfiles Student[] // one membership per teacher the user studies with
+
+  @@index([role])
+  @@map("users")
+}
+
+// ============================================================================
+// Tenant root
+// ============================================================================
+
+/// The tenant. Owns all courses, lessons, students, enrollments and payments.
+model Teacher {
+  id     String @id @default(cuid())
+  userId String @unique
+
+  // Public profile
+  slug           String  @unique // unique storefront handle, e.g. /t/amine-math
+  displayName    String
+  headline       String? // short profile tagline
+  biography      String? @db.Text
+  specialization String
+  wilaya         Wilaya
+  profileImage   String?
+  isVerified     Boolean @default(false)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Relations
+  user               User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  courses            Course[]
+  lessons            Lesson[]
+  students           Student[]
+  enrollments        Enrollment[]
+  payments           Payment[]
+  wallet             TeacherWallet?
+  withdrawalRequests WithdrawalRequest[]
+
+  @@index([wilaya])
+  @@index([specialization])
+  @@map("teachers")
+}
+
+// ============================================================================
+// Tenant-scoped entities (every row carries teacherId for isolation)
+// ============================================================================
+
+/// A student membership scoped to a single teacher (tenant).
+/// The same User may have several Student rows, one per teacher.
+model Student {
+  id        String @id @default(cuid())
+  userId    String
+  teacherId String
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Relations
+  user        User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  teacher     Teacher      @relation(fields: [teacherId], references: [id], onDelete: Cascade)
+  enrollments Enrollment[]
+
+  @@unique([teacherId, userId]) // a user is a student under a teacher only once
+  @@index([teacherId])
+  @@index([userId])
+  @@map("students")
+}
+
+/// Global course taxonomy shared across all tenants (e.g. "Mathematics").
+/// Categories are platform-level data, typically managed by ADMIN.
+model Category {
+  id   String @id @default(cuid())
+  name String @unique
+  slug String @unique
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Relations
+  courses Course[]
+
+  @@map("categories")
+}
+
+/// A course owned by exactly one teacher.
+model Course {
+  id         String  @id @default(cuid())
+  teacherId  String
+  categoryId String?
+
+  title         String
+  slug          String
+  description   String?        @db.Text
+  thumbnail     String?
+  access        CourseAccess   @default(FREE)
+  // Teacher-controlled price. Enforce (access = PAID => price > 0) at app layer
+  // (or via a DB CHECK constraint in a migration).
+  price         Decimal        @default(0) @db.Decimal(10, 2)
+  currency      String         @default("DZD")
+  status        CourseStatus   @default(DRAFT)
+  academicLevel AcademicLevel?
+  publishedAt   DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Relations
+  teacher     Teacher      @relation(fields: [teacherId], references: [id], onDelete: Cascade)
+  category    Category?    @relation(fields: [categoryId], references: [id], onDelete: SetNull)
+  lessons     Lesson[]
+  enrollments Enrollment[]
+  payments    Payment[]
+
+  @@unique([teacherId, slug]) // slug unique within a tenant
+  @@index([teacherId])
+  @@index([teacherId, status])
+  @@index([access])
+  @@index([categoryId])
+  @@index([academicLevel])
+  @@map("courses")
+}
+
+/// A lesson belonging to a course. `teacherId` is denormalized from the parent
+/// course to keep tenant isolation and indexing cheap.
+model Lesson {
+  id        String @id @default(cuid())
+  teacherId String
+  courseId  String
+
+  title           String
+  slug            String
+  content         String? @db.Text
+  videoUrl        String?
+  position        Int // ordering within the course
+  durationMinutes Int?
+  isPreview       Boolean @default(false) // viewable without enrollment
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Relations
+  teacher Teacher @relation(fields: [teacherId], references: [id], onDelete: Cascade)
+  course  Course  @relation(fields: [courseId], references: [id], onDelete: Cascade)
+
+  @@unique([courseId, slug])
+  @@unique([courseId, position])
+  @@index([courseId])
+  @@index([teacherId])
+  @@map("lessons")
+}
+
+/// Links a student to a course they enrolled in (both within the same tenant).
+model Enrollment {
+  id        String @id @default(cuid())
+  teacherId String
+  studentId String
+  courseId  String
+
+  status      EnrollmentStatus @default(ACTIVE)
+  enrolledAt  DateTime         @default(now())
+  completedAt DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Relations
+  teacher Teacher  @relation(fields: [teacherId], references: [id], onDelete: Cascade)
+  student Student  @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  course  Course   @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  payment Payment? // present for paid-course enrollments
+
+  @@unique([studentId, courseId]) // no duplicate enrollment
+  @@index([teacherId])
+  @@index([courseId])
+  @@index([studentId])
+  @@index([teacherId, status])
+  @@map("enrollments")
+}
+
+/// A payment record for a paid-course enrollment.
+model Payment {
+  id           String @id @default(cuid())
+  teacherId    String
+  courseId     String
+  enrollmentId String @unique // one payment per enrollment (1:1)
+
+  amount      Decimal       @db.Decimal(10, 2)
+  currency    String        @default("DZD")
+  status      PaymentStatus @default(PENDING)
+  provider    String? // e.g. "chargily", "manual", "stripe"
+  providerRef String? // external transaction id
+  paidAt      DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Relations
+  teacher    Teacher    @relation(fields: [teacherId], references: [id], onDelete: Cascade)
+  course     Course     @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  enrollment Enrollment @relation(fields: [enrollmentId], references: [id], onDelete: Cascade)
+
+  @@index([teacherId])
+  @@index([courseId])
+  @@index([status])
+  @@map("payments")
+}
+
+// ============================================================================
+// Teacher earnings & payouts
+// ============================================================================
+
+/// One wallet per teacher (1:1). Holds running financial balances. Mutate
+/// these counters inside transactions alongside Payment / WithdrawalRequest
+/// changes to keep them consistent.
+model TeacherWallet {
+  id        String @id @default(cuid())
+  teacherId String @unique
+
+  balance         Decimal @default(0) @db.Decimal(12, 2) // currently withdrawable
+  lifetimeRevenue Decimal @default(0) @db.Decimal(12, 2) // total ever earned
+  totalWithdrawn  Decimal @default(0) @db.Decimal(12, 2) // total paid out
+  currency        String  @default("DZD")
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Relations
+  teacher Teacher @relation(fields: [teacherId], references: [id], onDelete: Cascade)
+
+  @@map("teacher_wallets")
+}
+
+/// A teacher-initiated payout request, reviewed/settled by an ADMIN.
+model WithdrawalRequest {
+  id        String @id @default(cuid())
+  teacherId String
+
+  amount      Decimal          @db.Decimal(12, 2)
+  currency    String           @default("DZD")
+  status      WithdrawalStatus @default(PENDING)
+  processedAt DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Relations
+  teacher Teacher @relation(fields: [teacherId], references: [id], onDelete: Cascade)
+
+  @@index([teacherId])
+  @@index([status])
+  @@index([teacherId, status])
+  @@map("withdrawal_requests")
+}
